@@ -16,6 +16,8 @@ class AgentState(TypedDict, total=False):
     final_answer: dict[str, Any]
     validation: dict[str, Any]
     errors: list[str]
+    agent_trace: list[dict[str, Any]]
+    agent_iterations: int
 
 
 __all__ = ["AgentState"]

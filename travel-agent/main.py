@@ -7,7 +7,7 @@ from travel_agent.graph import run_agent
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the travel agent LangGraph workflow.")
+    parser = argparse.ArgumentParser(description="Run the travel planning agent.")
     parser.add_argument("request", nargs="?", help="User request text")
     parser.add_argument("--group-id", help="Optional travel group context, e.g. G-0001")
     parser.add_argument(
@@ -27,6 +27,9 @@ def main() -> None:
         return
 
     final = result["final_answer"]
+    agent_actions = [step["action"] for step in result.get("agent_trace", [])]
+    if agent_actions:
+        print(f"agent_trace: {' -> '.join(agent_actions)}")
     print(f"node_trace: {' -> '.join(result.get('node_trace', []))}")
     print(f"outcome_type: {final['outcome_type']}")
     print(final["answer"])

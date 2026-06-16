@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import date
-from typing import Any
+from typing import Any, Callable
 
 from langgraph.graph import END, START, StateGraph
 
@@ -42,21 +42,22 @@ def run_agent(
     use_llm: bool | None = None,
 ) -> AgentState:
     path = ensure_database(db_path)
-    graph = build_graph()
     state: AgentState = {
         "user_request": user_request,
         "group_id": group_id,
         "db_path": str(path),
         "use_llm": has_llm_config() if use_llm is None else use_llm,
         "node_trace": [],
+        "agent_trace": [],
         "errors": [],
     }
-    result = graph.invoke(state)
+    result = _run_agent_loop(state)
     result.setdefault("policy_chunks", [])
     result.setdefault("db_context", {})
     result.setdefault("validation", {"ok": False, "issues": ["validation_not_run"]})
     result.setdefault("errors", [])
     result.setdefault("node_trace", [])
+    result.setdefault("agent_trace", [])
     return result
 
 
@@ -104,6 +105,123 @@ def build_graph():
     workflow.add_edge("repair_answer", END)
     workflow.add_edge("build_escalation", END)
     return workflow.compile()
+
+
+MAX_AGENT_ITERATIONS = 12
+
+
+def _run_agent_loop(initial_state: AgentState) -> AgentState:
+    state: AgentState = dict(initial_state)
+
+    for iteration in range(1, MAX_AGENT_ITERATIONS + 1):
+        action = _decide_next_action(state)
+        state["agent_trace"] = _append_agent_trace(state, iteration, action)
+        state["agent_iterations"] = iteration
+
+        if action["name"] == "finish":
+            return state
+
+        try:
+            updates = _execute_agent_action(action["name"], state)
+        except Exception as exc:
+            state["errors"] = [
+                *state.get("errors", []),
+                f"agent_action_failed:{action['name']}:{exc}",
+            ]
+            updates = _build_escalation_node(state)
+
+        state = _merge_state(state, updates)
+
+    state["errors"] = [
+        *state.get("errors", []),
+        f"agent_iteration_limit_exceeded:{MAX_AGENT_ITERATIONS}",
+    ]
+    if "final_answer" not in state:
+        state = _merge_state(state, _build_escalation_node(state))
+    return state
+
+
+def _decide_next_action(state: AgentState) -> dict[str, str]:
+    if "understanding" not in state:
+        return _agent_action("classify_request", "understand the user goal and extract trip facts")
+
+    if "context_plan" not in state:
+        return _agent_action("plan_context", "choose which knowledge sources and tools are needed")
+
+    if "final_answer" not in state:
+        plan = state.get("context_plan", {})
+        route = plan.get("route")
+
+        if route == "clarification":
+            return _agent_action("build_clarification", "ask for missing fields before using tools")
+
+        if route == "data_lookup" and "db_context" not in state:
+            return _agent_action("load_db_context", "fetch requested structured data")
+
+        if route in {"planning", "replanning", "risk"} and "db_context" not in state:
+            return _agent_action("load_trip_context", "load candidate flights, hotels, tours, and group data")
+
+        if route in {"info", "planning", "replanning", "risk"} and "policy_chunks" not in state:
+            return _agent_action("retrieve_policy", "retrieve relevant policy context")
+
+        return _agent_action("generate_answer", "compose a grounded candidate answer")
+
+    if "validation" not in state:
+        return _agent_action("validate_answer", "check the candidate answer against available data")
+
+    validation = state.get("validation", {})
+    if validation.get("ok"):
+        return _agent_action("finish", "validated answer is ready")
+
+    understanding = state.get("understanding", {})
+    if {"visa_manual_review", "manual_review"} & set(understanding.get("risk_flags", [])):
+        return _agent_action("build_escalation", "route risky case to human review")
+
+    return _agent_action("repair_answer", "mark unsafe answer for manual review")
+
+
+def _execute_agent_action(action_name: str, state: AgentState) -> AgentState:
+    actions: dict[str, Callable[[AgentState], AgentState]] = {
+        "classify_request": _classify_request_node,
+        "plan_context": _plan_context_node,
+        "build_clarification": _build_clarification_node,
+        "retrieve_policy": _retrieve_policy_node,
+        "load_db_context": _load_db_context_node,
+        "load_trip_context": _load_trip_context_node,
+        "generate_answer": _generate_answer_node,
+        "validate_answer": _validate_answer_node,
+        "repair_answer": _repair_answer_node,
+        "build_escalation": _build_escalation_node,
+    }
+    try:
+        return actions[action_name](state)
+    except KeyError as exc:
+        raise ValueError(f"unknown agent action: {action_name}") from exc
+
+
+def _agent_action(name: str, reason: str) -> dict[str, str]:
+    return {"name": name, "reason": reason}
+
+
+def _append_agent_trace(
+    state: AgentState,
+    iteration: int,
+    action: dict[str, str],
+) -> list[dict[str, Any]]:
+    return [
+        *state.get("agent_trace", []),
+        {
+            "iteration": iteration,
+            "action": action["name"],
+            "reason": action["reason"],
+        },
+    ]
+
+
+def _merge_state(state: AgentState, updates: AgentState) -> AgentState:
+    merged: AgentState = dict(state)
+    merged.update(updates)
+    return merged
 
 
 def _classify_request_node(state: AgentState) -> AgentState:
@@ -234,7 +352,7 @@ def _repair_answer_node(state: AgentState) -> AgentState:
         final_answer["outcome_type"] = "escalation"
     final_answer["answer"] = (
         final_answer.get("answer", "")
-        + " Ответ помечен для ручной проверки после validator issues."
+        + "\n\nЯ пометил ответ для ручной проверки: validator нашёл риск в автоматическом выводе."
     ).strip()
     return {
         "final_answer": final_answer,
@@ -249,7 +367,11 @@ def _build_escalation_node(state: AgentState) -> AgentState:
         {
             "outcome_type": "escalation",
             "requires_human_review": True,
-            "answer": "Кейс требует ручной проверки перед подтверждением.",
+            "answer": (
+                "Автоматически подтверждать этот кейс нельзя: в условиях есть риск, "
+                "который должен проверить человек.\n\n"
+                "Я могу оставить подобранный вариант как черновик и передать его на ручную проверку."
+            ),
         }
     )
     return {
@@ -400,14 +522,24 @@ def _generate_candidate_answer(
     if _is_confirmation_without_review(understanding):
         return FinalAnswer(
             outcome_type="escalation",
-            answer="Этот кейс нельзя подтверждать автоматически: требуется ручная проверка ограничений.",
+            answer=(
+                "Я не буду подтверждать этот вариант автоматически: вижу ограничения, "
+                "которые требуют ручной проверки.\n\n"
+                "Могу подготовить для оператора короткое резюме по выбранному варианту, "
+                "рискам и данным, которые нужно подтвердить."
+            ),
             requires_human_review=True,
         )
 
     if understanding.intent == "unsupported":
         return FinalAnswer(
             outcome_type="rejection",
-            answer="Я не могу бронировать, оплачивать или подтверждать услуги автоматически. Могу только подобрать вариант и передать рискованный кейс на ручную проверку.",
+            answer=(
+                "Бронирование, оплата и финальное подтверждение вне моей зоны действий.\n\n"
+                "Зато я могу довести подбор до проверяемого варианта: сравнить рейсы, "
+                "отели или туры, объяснить компромиссы и отметить, что нужно передать "
+                "на ручную проверку."
+            ),
             requires_human_review=False,
         )
 
@@ -415,7 +547,10 @@ def _generate_candidate_answer(
     if trip_context is None:
         return FinalAnswer(
             outcome_type="clarification",
-            answer="Нужен group_id или направление, чтобы собрать варианты из базы.",
+            answer=(
+                "Пока не хватает опоры для поиска: нужен group_id или хотя бы направление.\n\n"
+                "Дайте одно из них, и я сравню доступные рейсы, отели и туры по базе."
+            ),
         )
 
     selection = _select_trip(understanding, trip_context)
@@ -432,7 +567,11 @@ def _generate_candidate_answer(
     outcome = "escalation" if hard_risk else "recommendation"
     return FinalAnswer(
         outcome_type=outcome,
-        answer=_selection_message(selection, requires_review=hard_risk),
+        answer=_selection_message(
+            selection,
+            understanding=understanding,
+            requires_review=hard_risk,
+        ),
         flight_id=selection.get("flight_id"),
         hotel_id=selection.get("hotel_id"),
         tour_id=selection.get("tour_id"),
@@ -455,10 +594,22 @@ def _load_data_lookup_context(
 
 
 def _clarification_answer(understanding: RequestUnderstanding) -> FinalAnswer:
-    missing = ", ".join(understanding.missing_fields) or "детали поездки"
+    missing = ", ".join(_missing_field_label(field) for field in understanding.missing_fields)
+    missing = missing or "детали поездки"
+    opener = _variant(
+        understanding.user_request,
+        [
+            "Я готов собрать варианты, но сначала нужно добрать вводные",
+            "Для нормального подбора мне не хватает пары опорных данных",
+            "Чтобы не гадать и не тащить в ответ лишние варианты, уточните",
+        ],
+    )
     return FinalAnswer(
         outcome_type="clarification",
-        answer=f"Нужно уточнить: {missing}. После этого можно подобрать варианты.",
+        answer=(
+            f"{opener}: {missing}.\n\n"
+            "После этого я пересоберу поиск и сравню варианты по цене, ограничениям и рискам."
+        ),
     )
 
 
@@ -466,12 +617,22 @@ def _info_answer(policy_chunks: list[Any]) -> FinalAnswer:
     if not policy_chunks:
         return FinalAnswer(
             outcome_type="info",
-            answer="В документах не найдено релевантное правило для этого вопроса.",
+            answer=(
+                "Я не нашёл в подключённых правилах явного пункта по этому вопросу.\n\n"
+                "Чтобы не выдумывать условие, лучше вынести это на ручное уточнение. "
+                "По runtime-данным я могу уверенно отвечать только на правила, которые есть в документах."
+            ),
         )
     headings = "; ".join(_chunk_heading(chunk) for chunk in policy_chunks[:3])
+    highlights = _policy_highlights(policy_chunks)
     return FinalAnswer(
         outcome_type="info",
-        answer=f"По правилам сервиса нужно ориентироваться на разделы: {headings}.",
+        answer=(
+            "Я бы ориентировался на найденные правила, а не на общее предположение.\n\n"
+            f"Релевантные разделы: {headings}.\n"
+            f"Суть для решения: {highlights}\n\n"
+            "Если в конкретном варианте это условие не подтверждено данными, я не буду подавать его как гарантированное."
+        ),
     )
 
 
@@ -482,11 +643,31 @@ def _chunk_heading(chunk: Any) -> str:
 
 
 def _data_lookup_answer(db_context: dict[str, Any]) -> FinalAnswer:
+    group = db_context.get("group", {})
     members = db_context.get("members", {})
     if members.get("ok"):
-        names = ", ".join(item["full_name"] for item in members["data"])
-        return FinalAnswer(outcome_type="info", answer=f"В группе: {names}.")
-    return FinalAnswer(outcome_type="info", answer="Данные по запросу не найдены.")
+        member_text = ", ".join(_member_label(item) for item in members["data"])
+        group_prefix = ""
+        if group.get("ok"):
+            group_data = group["data"]
+            group_prefix = (
+                f"Группа {group_data['group_id']}: {group_data['origin_city']} -> "
+                f"{group_data['destination']}, бюджет {_format_price(group_data.get('budget_rub'))}.\n\n"
+            )
+        return FinalAnswer(
+            outcome_type="info",
+            answer=(
+                f"{group_prefix}В составе {len(members['data'])}: {member_text}.\n\n"
+                "При подборе я буду учитывать не только маршрут группы, но и персональные preferences участников."
+            ),
+        )
+    return FinalAnswer(
+        outcome_type="info",
+        answer=(
+            "Данные по запросу не найдены.\n\n"
+            "Проверьте group_id или traveler_id, и я заново подтяну карточку из базы."
+        ),
+    )
 
 
 def _extract_trip_context(db_context: dict[str, Any]) -> dict[str, Any] | None:
@@ -512,7 +693,6 @@ def _select_trip(
     constraints = set(understanding.constraints)
     budget = understanding.budget_rub or group.get("budget_rub")
     nights = _nights(group.get("start_date"), group.get("end_date")) or 1
-    text = understanding.user_request.lower()
 
     flights = _filter_flights(trip_context.get("flights", []), constraints)
     hotels = _filter_hotels(trip_context.get("hotels", []), constraints)
@@ -522,13 +702,22 @@ def _select_trip(
         tour = _best_tour(tours, budget)
         if tour:
             flight = _best_flight(flights or trip_context.get("flights", []), constraints)
+            hotel = _find_by_id(
+                hotels or trip_context.get("hotels", []),
+                "hotel_id",
+                tour.get("hotel_id"),
+            )
             return {
                 "status": "ok",
                 "flight_id": flight.get("flight_id") if flight else None,
                 "hotel_id": tour.get("hotel_id"),
                 "tour_id": tour.get("tour_id"),
                 "estimated_total_price": tour.get("total_price_rub"),
-                "rationale": "Выбран пакетный тур, потому что запрос допускает готовый вариант.",
+                "flight": flight,
+                "hotel": hotel,
+                "tour": tour,
+                "nights": nights,
+                "rationale": _tour_rationale(tour, budget),
             }
 
     pairs: list[dict[str, Any]] = []
@@ -548,7 +737,7 @@ def _select_trip(
     if not pairs:
         return {
             "status": "no_feasible",
-            "message": _no_feasible_message(text),
+            "message": _no_feasible_message(understanding),
         }
 
     best = sorted(pairs, key=lambda item: (-item["score"], item["total"]))[0]
@@ -558,7 +747,17 @@ def _select_trip(
         "hotel_id": best["hotel"]["hotel_id"],
         "tour_id": None,
         "estimated_total_price": best["total"],
-        "rationale": "Выбрана самая подходящая связка рейса и отеля под ограничения и бюджет.",
+        "flight": best["flight"],
+        "hotel": best["hotel"],
+        "tour": None,
+        "nights": nights,
+        "rationale": _selection_rationale(
+            best["flight"],
+            best["hotel"],
+            constraints,
+            budget,
+            best["total"],
+        ),
     }
 
 
@@ -659,15 +858,221 @@ def _flight_score(flight: dict[str, Any], constraints: set[str]) -> float:
     return score
 
 
-def _selection_message(selection: dict[str, Any], *, requires_review: bool) -> str:
+def _selection_message(
+    selection: dict[str, Any],
+    *,
+    understanding: RequestUnderstanding,
+    requires_review: bool,
+) -> str:
     ids = [
         selection.get("flight_id"),
         selection.get("hotel_id"),
         selection.get("tour_id"),
     ]
     joined = ", ".join(item for item in ids if item)
-    suffix = " Требуется ручная проверка перед подтверждением." if requires_review else ""
-    return f"Рекомендованный вариант: {joined}. {selection['rationale']}{suffix}"
+    opener = _variant(
+        understanding.user_request,
+        [
+            "Я бы взял этот вариант",
+            "Мой выбор здесь",
+            "Оптимальная сборка из доступных данных",
+        ],
+    )
+    price = _format_price(selection.get("estimated_total_price"))
+    first_line = f"{opener}: {joined}"
+    if price != "не указано":
+        first_line += f" за {price}"
+
+    details: list[str] = []
+    if selection.get("flight"):
+        details.append(f"Перелёт: {_flight_summary(selection['flight'])}")
+    if selection.get("hotel"):
+        details.append(
+            f"Отель: {_hotel_summary(selection['hotel'], nights=selection.get('nights'))}"
+        )
+    if selection.get("tour"):
+        details.append(f"Тур: {_tour_summary(selection['tour'])}")
+
+    next_step = (
+        "Перед подтверждением я бы отдал кейс человеку: здесь есть риск, который нельзя закрыть автоматически."
+        if requires_review
+        else "Следующий шаг: подтвердить, что эти ограничения остаются приоритетными, и тогда можно фиксировать вариант как основной."
+    )
+
+    return "\n".join(
+        [
+            first_line + ".",
+            *details,
+            f"Почему так: {selection['rationale']}",
+            next_step,
+        ]
+    )
+
+
+def _selection_rationale(
+    flight: dict[str, Any],
+    hotel: dict[str, Any],
+    constraints: set[str],
+    budget: int | None,
+    total: int,
+) -> str:
+    reasons: list[str] = []
+    if "avoid_night_arrival" in constraints and not flight.get("is_night_arrival"):
+        reasons.append("прилёт не ночной")
+    if "avoid_early_departure" in constraints and not flight.get("is_early_departure"):
+        reasons.append("вылет не ранний")
+    if "baggage_required" in constraints and flight.get("baggage_included"):
+        reasons.append("багаж уже включён")
+    if "direct_flight" in constraints and flight.get("is_direct"):
+        reasons.append("требование прямого рейса сохранено")
+    elif flight.get("stops"):
+        reasons.append(f"есть {_stops_label(flight.get('stops'))}, но вариант выигрывает по балансу цены и условий")
+
+    if "breakfast_required" in constraints and hotel.get("breakfast_included"):
+        reasons.append("завтрак включён")
+    if "free_cancellation_required" in constraints and hotel.get("free_cancellation"):
+        reasons.append("есть бесплатная отмена")
+    if hotel.get("rating"):
+        reasons.append(f"у отеля высокий рейтинг {hotel['rating']}")
+    if budget is not None:
+        margin = int(budget) - int(total)
+        if margin >= 0:
+            reasons.append(f"сборка укладывается в бюджет с запасом {_format_price(margin)}")
+
+    if not reasons:
+        return "это лучший баланс цены, комфорта и доступных ограничений среди вариантов в базе."
+    return "; ".join(reasons) + "."
+
+
+def _tour_rationale(tour: dict[str, Any], budget: int | None) -> str:
+    reasons = ["запрос допускает готовый пакетный вариант"]
+    if tour.get("includes_flight"):
+        reasons.append("перелёт входит в тур")
+    if tour.get("includes_transfer"):
+        reasons.append("трансфер уже включён")
+    if budget is not None:
+        margin = int(budget) - int(tour.get("total_price_rub") or 0)
+        if margin >= 0:
+            reasons.append(f"пакет укладывается в бюджет с запасом {_format_price(margin)}")
+    return "; ".join(reasons) + "."
+
+
+def _flight_summary(flight: dict[str, Any]) -> str:
+    baggage = "багаж включён" if flight.get("baggage_included") else "без багажа"
+    route = f"{flight.get('origin_city')} -> {flight.get('destination')}"
+    times = f"{flight.get('departure_time')} -> {flight.get('arrival_time')}"
+    notes = f" {flight['notes']}" if flight.get("notes") else ""
+    return (
+        f"{flight.get('flight_id')} ({route}, {times}, {_stops_label(flight.get('stops'))}, "
+        f"{baggage}, {_format_price(flight.get('price_rub'))}).{notes}"
+    )
+
+
+def _hotel_summary(hotel: dict[str, Any], *, nights: int | None) -> str:
+    meal = "завтрак включён" if hotel.get("breakfast_included") else "без завтрака"
+    cancellation = (
+        "бесплатная отмена" if hotel.get("free_cancellation") else "без бесплатной отмены"
+    )
+    nights_text = f", {nights} ноч." if nights else ""
+    notes = f" {hotel['notes']}" if hotel.get("notes") else ""
+    return (
+        f"{hotel.get('hotel_id')} ({hotel.get('stars')}*, рейтинг {hotel.get('rating')}, "
+        f"{_format_price(hotel.get('price_per_night_rub'))}/ночь{nights_text}, "
+        f"{meal}, {cancellation}).{notes}"
+    )
+
+
+def _tour_summary(tour: dict[str, Any]) -> str:
+    includes = []
+    if tour.get("includes_flight"):
+        includes.append("перелёт")
+    if tour.get("includes_transfer"):
+        includes.append("трансфер")
+    included_text = ", ".join(includes) or "состав пакета нужно проверить"
+    notes = f" {tour['notes']}" if tour.get("notes") else ""
+    return (
+        f"{tour.get('tour_id')} ({included_text}, отель {tour.get('hotel_id')}, "
+        f"{_format_price(tour.get('total_price_rub'))}).{notes}"
+    )
+
+
+def _format_price(value: Any) -> str:
+    if value is None:
+        return "не указано"
+    try:
+        return f"{int(value):,}".replace(",", " ") + " руб"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _stops_label(stops: Any) -> str:
+    try:
+        count = int(stops or 0)
+    except (TypeError, ValueError):
+        return "пересадки не указаны"
+    if count == 0:
+        return "прямой рейс"
+    if count == 1:
+        return "1 пересадка"
+    return f"{count} пересадки"
+
+
+def _find_by_id(items: list[dict[str, Any]], key: str, value: Any) -> dict[str, Any] | None:
+    for item in items:
+        if item.get(key) == value:
+            return item
+    return None
+
+
+def _member_label(member: dict[str, Any]) -> str:
+    age = f", {member['age']} лет" if member.get("age") is not None else ""
+    return f"{member.get('full_name')} ({_role_label(member.get('role_in_group'))}{age})"
+
+
+def _role_label(role: Any) -> str:
+    return {
+        "adult": "взрослый",
+        "child": "ребёнок",
+        "lead": "лид",
+    }.get(str(role), str(role or "участник"))
+
+
+def _policy_highlights(policy_chunks: list[Any]) -> str:
+    highlights: list[str] = []
+    for chunk in policy_chunks[:3]:
+        text = chunk.get("text") if isinstance(chunk, dict) else getattr(chunk, "text", "")
+        sentence = _compact_policy_text(str(text))
+        if sentence:
+            highlights.append(sentence)
+    return " ".join(highlights) if highlights else "релевантные правила найдены, но требуют ручной интерпретации."
+
+
+def _compact_policy_text(text: str) -> str:
+    lines = [line.strip(" -") for line in text.splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith("#"):
+            continue
+        line = line.lstrip("0123456789. ")
+        if line:
+            return line.rstrip(".") + "."
+    return ""
+
+
+def _missing_field_label(field: str) -> str:
+    return {
+        "destination": "направление",
+        "budget_rub": "бюджет",
+        "start_date": "дата вылета",
+        "end_date": "дата возвращения",
+        "group_id": "group_id",
+    }.get(field, field)
+
+
+def _variant(seed: str, options: list[str]) -> str:
+    if not options:
+        return ""
+    index = sum(ord(ch) for ch in seed) % len(options)
+    return options[index]
 
 
 def _runtime_signals(
@@ -814,10 +1219,41 @@ def _no_feasible_outcome(understanding: RequestUnderstanding) -> str:
     return "clarification"
 
 
-def _no_feasible_message(text: str) -> str:
+def _no_feasible_message(understanding: RequestUnderstanding) -> str:
+    text = understanding.user_request.lower()
+    constraints = _constraint_summary(understanding.constraints)
+    budget = _format_price(understanding.budget_rub)
     if "без превышения" in text:
-        return "В базе нет варианта, который не нарушает требования и не превышает бюджет."
-    return "Нужен компромисс по бюджету или ограничениям: подходящей связки в базе нет."
+        return (
+            "Я проверил доступные связки, но жёсткий набор условий не сходится с бюджетом.\n\n"
+            f"Ограничения: {constraints}. Бюджет: {budget}.\n"
+            "Чтобы продолжить, нужно ослабить одно из условий: бюджет, класс отеля, прямой рейс или другой обязательный фильтр."
+        )
+    return (
+        "В базе нет безопасной связки, которую я могу уверенно рекомендовать под текущие условия.\n\n"
+        f"Ограничения: {constraints}. "
+        "Предлагаю выбрать, чем можно пожертвовать: ценой, комфортом перелёта или требованиями к отелю."
+    )
+
+
+def _constraint_summary(constraints: list[str]) -> str:
+    labels = [_constraint_label(item) for item in constraints]
+    labels = [label for label in labels if label]
+    return ", ".join(labels) if labels else "жёсткие ограничения не указаны"
+
+
+def _constraint_label(constraint: str) -> str:
+    return {
+        "avoid_early_departure": "без раннего вылета",
+        "hotel_5_required": "отель 5*",
+        "hotel_4plus_required": "отель не ниже 4*",
+        "baggage_required": "багаж включён",
+        "breakfast_required": "завтрак включён",
+        "free_cancellation_required": "бесплатная отмена",
+        "direct_flight": "прямой рейс",
+        "avoid_night_arrival": "без ночного прилёта",
+        "child_in_group": "есть ребёнок в группе",
+    }.get(constraint, constraint)
 
 
 def _dedupe(items: list[str]) -> list[str]:

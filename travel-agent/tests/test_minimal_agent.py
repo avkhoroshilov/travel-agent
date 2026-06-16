@@ -32,7 +32,17 @@ def test_agent_recommends_family_istanbul(tmp_path):
     assert answer["outcome_type"] == "recommendation"
     assert answer["flight_id"] == "FL-102"
     assert answer["hotel_id"] == "HT-045"
+    assert "FL-102" in answer["answer"]
+    assert "HT-045" in answer["answer"]
+    assert "Почему так:" in answer["answer"]
+    assert "Следующий шаг:" in answer["answer"]
     assert result["validation"]["ok"] is True
+    assert [step["action"] for step in result["agent_trace"]] == [
+        *result["node_trace"],
+        "finish",
+    ]
+    assert all(step["reason"] for step in result["agent_trace"])
+    assert result["agent_iterations"] == len(result["agent_trace"])
 
 
 def test_agent_answers_info_without_reference_sources(tmp_path):
