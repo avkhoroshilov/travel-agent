@@ -26,7 +26,8 @@ pytest tests/ -v
 classify_request -> plan_context -> RAG/tools -> generate_answer -> validate_answer
 ```
 
-LangSmith намеренно не подключён. Eval и локальный запуск работают без него.
+LangSmith и Langfuse подключены как optional observability-слой. Без ключей
+локальный запуск, тесты и eval работают в deterministic fallback-режиме.
 
 Запуск одного запроса:
 
@@ -85,6 +86,55 @@ python main.py "Подбери поездку в Стамбул" --group-id G-00
 
 Если ключ не задан, `--llm` не ломает запуск: workflow остаётся в fallback-режиме.
 
+## Observability: LangSmith и Langfuse
+
+LangGraph получает `run_name`, `tags` и `metadata`, поэтому при включённом
+LangSmith tracing в интерфейсе видны шаги workflow и входные параметры кейса.
+
+```bash
+export LANGSMITH_TRACING=true
+export LANGSMITH_API_KEY=...
+export LANGSMITH_PROJECT=travel-agent
+export TRAVEL_AGENT_LANGSMITH_DATASET=travel-agent-qa
+
+python main.py "Подбери поездку в Стамбул" --group-id G-0001 --llm
+```
+
+Langfuse используется дополнительно для runtime-событий и score
+`validation_ok`. Это не обязательная зависимость для запуска без ключей.
+
+```bash
+export LANGFUSE_PUBLIC_KEY=...
+export LANGFUSE_SECRET_KEY=...
+export LANGFUSE_HOST=https://cloud.langfuse.com
+
+python main.py "Кто входит в группу G-0001?" --group-id G-0001
+```
+
+## LangSmith dataset
+
+Dataset собирается только из `data/qa/qa.jsonl` и `data/reference/*.csv`.
+Runtime агента эти файлы как источник ответа не читает.
+
+Проверить payload без сетевых вызовов:
+
+```bash
+python scripts/create_langsmith_dataset.py --dry-run
+```
+
+Создать или дополнить dataset в LangSmith:
+
+```bash
+export LANGSMITH_API_KEY=...
+python scripts/create_langsmith_dataset.py --dataset-name travel-agent-qa
+```
+
+Пересоздать примеры в существующем dataset:
+
+```bash
+python scripts/create_langsmith_dataset.py --dataset-name travel-agent-qa --recreate
+```
+
 ## Первые замеры качества
 
 `data/qa/` и `data/reference/` используются только внутри eval-скрипта. Runtime агента читает только:
@@ -110,9 +160,26 @@ python scripts/run_eval.py --llm
 python scripts/run_eval.py --category planning
 ```
 
+LangSmith experiment по заранее созданному dataset:
+
+```bash
+export LANGSMITH_TRACING=true
+export LANGSMITH_API_KEY=...
+python scripts/run_eval.py --langsmith --dataset-name travel-agent-qa
+```
+
 JSON-отчёт сохраняется в `eval_results/latest.json` и не коммитится. Основные метрики:
 
 - `outcome_accuracy` — совпадение `outcome_type` с QA.
 - `expected_entity_accuracy` — совпадение ожидаемых `flight_id`, `hotel_id`, `tour_id` из QA.
 - `reference_flight_accuracy` / `reference_hotel_accuracy` — совпадение с `data/reference/*.csv`.
 - `validation_ok_rate` — доля ответов без validator issues.
+
+## Проверка перед сдачей
+
+```bash
+pytest tests -q
+python scripts/run_eval.py --json --output /tmp/travel_agent_eval_latest.json
+python scripts/create_langsmith_dataset.py --dry-run --preview-output /tmp/langsmith_dataset_preview.json
+python main.py "Подбери семейную поездку в Стамбул и не предлагай варианты без завтрака." --group-id G-0001
+```

@@ -14,6 +14,11 @@ if str(ROOT) not in sys.path:
 
 from travel_agent.config import EVAL_RESULTS_DIR, QA_DIR, REFERENCE_DIR, ensure_database
 from travel_agent.graph import run_agent
+from travel_agent.langsmith_utils import (
+    get_langsmith_dataset_name,
+    get_langsmith_experiment_prefix,
+    run_langsmith_evaluation,
+)
 
 
 QA_PATH = QA_DIR / "qa.jsonl"
@@ -40,7 +45,17 @@ def run_eval(
 
     results = []
     for case in cases:
-        state = run_agent(case["user_request"], group_id=case.get("group_id"), use_llm=use_llm)
+        state = run_agent(
+            case["user_request"],
+            group_id=case.get("group_id"),
+            use_llm=use_llm,
+            trace_metadata={
+                "source": "local_eval",
+                "case_id": case["case_id"],
+                "category": case["category"],
+                "input_channel": case.get("input_channel"),
+            },
+        )
         final = state["final_answer"]
         expected_entities = case.get("expected_entities") or {}
         entity_checks = {
@@ -165,7 +180,38 @@ def main() -> None:
         action="store_true",
         help="Use configured LLM nodes during eval. Default keeps eval deterministic.",
     )
+    parser.add_argument(
+        "--langsmith",
+        action="store_true",
+        help="Run LangSmith evaluate() instead of the local JSON eval.",
+    )
+    parser.add_argument(
+        "--dataset-name",
+        default=get_langsmith_dataset_name(),
+        help="LangSmith dataset name for --langsmith.",
+    )
+    parser.add_argument(
+        "--experiment-prefix",
+        default=get_langsmith_experiment_prefix(),
+        help="LangSmith experiment prefix for --langsmith.",
+    )
+    parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=0,
+        help="LangSmith evaluate max_concurrency. 0 keeps execution serial.",
+    )
     args = parser.parse_args()
+
+    if args.langsmith:
+        result = run_langsmith_evaluation(
+            dataset_name=args.dataset_name,
+            experiment_prefix=args.experiment_prefix,
+            use_llm=args.llm,
+            max_concurrency=args.max_concurrency,
+        )
+        print(result)
+        return
 
     report = run_eval(
         category=args.category,

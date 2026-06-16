@@ -16,6 +16,7 @@ from travel_agent.llm import (
     get_classifier_llm,
     has_llm_config,
 )
+from travel_agent.langsmith_utils import maybe_trace_langfuse_agent_run
 from travel_agent.retriever import retrieve_policy
 from travel_agent.schemas import (
     FinalAnswer,
@@ -40,9 +41,15 @@ def run_agent(
     group_id: str | None = None,
     db_path: str | None = None,
     use_llm: bool | None = None,
+    trace_metadata: dict[str, Any] | None = None,
 ) -> AgentState:
     path = ensure_database(db_path)
     graph = build_graph()
+    metadata = {
+        "app": "travel-agent",
+        "group_id": group_id,
+        **(trace_metadata or {}),
+    }
     state: AgentState = {
         "user_request": user_request,
         "group_id": group_id,
@@ -51,12 +58,25 @@ def run_agent(
         "node_trace": [],
         "errors": [],
     }
-    result = graph.invoke(state)
+    result = graph.invoke(
+        state,
+        config={
+            "run_name": "travel_agent_graph",
+            "tags": ["travel-agent", "langgraph"],
+            "metadata": metadata,
+        },
+    )
     result.setdefault("policy_chunks", [])
     result.setdefault("db_context", {})
     result.setdefault("validation", {"ok": False, "issues": ["validation_not_run"]})
     result.setdefault("errors", [])
     result.setdefault("node_trace", [])
+    maybe_trace_langfuse_agent_run(
+        user_request=user_request,
+        group_id=group_id,
+        result=result,
+        metadata=metadata,
+    )
     return result
 
 
