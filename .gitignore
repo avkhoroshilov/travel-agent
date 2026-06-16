@@ -1,0 +1,4 @@
+.env
+.conda-travel-agent/
+__pycache__/
+*.pyc
