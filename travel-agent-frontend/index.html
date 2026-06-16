@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Travel Agent Chat</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Travel Agent</p>
+          <h1>Чат подбора поездок</h1>
+        </div>
+        <div class="status-row">
+          <span class="status-pill" id="memoryStatus">Память: 0</span>
+          <span class="status-pill" id="apiStatus">API: проверка</span>
+        </div>
+      </header>
+
+      <main class="workspace-grid">
+        <aside class="profile-rail" aria-label="Профиль сессии">
+          <div class="rail-head">
+            <p class="eyebrow">Профиль сессии</p>
+            <h2 id="activeProfileTitle">Загрузка</h2>
+          </div>
+
+          <label class="field">
+            <span>Категория QA</span>
+            <select id="categoryFilter"></select>
+          </label>
+
+          <div class="profile-list" id="profileList"></div>
+
+          <section class="profile-summary" id="profileSummary"></section>
+        </aside>
+
+        <section class="chat-workbench">
+          <section class="chat-panel">
+            <div class="chat-head">
+              <div>
+                <p class="eyebrow">Сессия</p>
+                <h2 id="sessionTitle">Новая сессия</h2>
+              </div>
+              <button class="ghost-button" id="newSessionButton" type="button">
+                Новая
+              </button>
+            </div>
+
+            <div class="chat-stream" id="chatStream" aria-live="polite"></div>
+
+            <form class="composer" id="chatForm">
+              <textarea
+                id="messageInput"
+                rows="3"
+                placeholder="Напишите запрос агенту"
+              ></textarea>
+              <button class="send-button" id="sendButton" type="submit">
+                Отправить
+              </button>
+            </form>
+          </section>
+
+          <section class="inspector-panel" id="inspectorPanel">
+            <div class="inspector-empty" id="emptyInspector">
+              <p class="eyebrow">Диагностика</p>
+              <h2>Последний ответ появится здесь</h2>
+            </div>
+
+            <div class="inspector-content is-hidden" id="inspectorContent">
+              <div class="answer-strip" id="answerStrip">
+                <div>
+                  <p class="eyebrow">Последний ответ</p>
+                  <h2 id="outcomeTitle"></h2>
+                </div>
+                <span class="status-pill" id="latencyPill"></span>
+              </div>
+
+              <div class="entity-grid" id="entityGrid"></div>
+
+              <div class="trace-line">
+                <span>Trace</span>
+                <code id="traceText"></code>
+              </div>
+
+              <div class="diagnostic-grid">
+                <section>
+                  <h3>Понимание</h3>
+                  <div class="kv-list" id="understandingList"></div>
+                </section>
+                <section>
+                  <h3>Память и проверка</h3>
+                  <div class="kv-list" id="validationList"></div>
+                </section>
+              </div>
+
+              <details class="raw-details">
+                <summary>JSON state</summary>
+                <pre id="rawJson"></pre>
+              </details>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
